@@ -1,0 +1,10 @@
+{
+  "voice": {
+    "provider": "chatterbox",
+    "speed": 1.1,
+    "ref_wav": "assets/verity_ref.wav",
+    "elevenlabs_voice": "TX3LPaxmHKxFdv7VOQHJ"
+  },
+  "blender": "",
+  "render_jobs": 3
+}
