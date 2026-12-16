@@ -13,11 +13,32 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 SETTINGS = os.path.join(ROOT, "settings.json")
 KEYS = os.path.join(ROOT, "keys.env")
 
+
+def gpu_here():
+    """Is there an NVIDIA GPU? Checked without importing torch - it may not be installed yet."""
+    if os.environ.get("COLAB_GPU"):
+        return True
+    if os.path.exists("/dev/nvidia0") or os.path.exists("/dev/nvidiactl"):
+        return True
+    return bool(shutil.which("nvidia-smi"))
+
+
+def default_jobs():
+    """How many Blender instances to run at once when settings.json says "auto".
+
+    Kaggle (T4 x2, 16 GB) -> 4, a single-GPU cloud box like Colab -> 2, CPU-only -> 1. A 12 GB
+    runtime must never meet a pile of Blenders at once, so the answer follows the hardware."""
+    if os.path.isdir("/kaggle"):
+        return 4
+    return 2 if gpu_here() else 1
+
+
 DEFAULTS = {
     "voice": {"provider": "chatterbox", "speed": 1.1, "ref_wav": "assets/verity_ref.wav",
+              "exaggeration": 0.55, "cfg_weight": 0.55,
               "elevenlabs_voice": "TX3LPaxmHKxFdv7VOQHJ"},
     "blender": "",
-    "render_jobs": 3,
+    "render_jobs": "auto",   # "auto" = 4 on Kaggle / 2 with a GPU / 1 on CPU-only; or write a number
 }
 
 
@@ -30,6 +51,12 @@ def load():
                 cfg[k].update(v)
             else:
                 cfg[k] = v
+    # "auto" (or a typo) -> whatever this machine can safely run; an explicit number always wins
+    try:
+        cfg["render_jobs"] = default_jobs() if cfg.get("render_jobs") in (None, "", "auto") \
+            else int(cfg["render_jobs"])
+    except (TypeError, ValueError):
+        cfg["render_jobs"] = default_jobs()
     return cfg
 
 

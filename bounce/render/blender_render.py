@@ -59,10 +59,38 @@ JOINT_ORDER = data.get("joint_order", {})
 SET_NAME = data.get("set", "baseplate")
 LOOK = bsets.look_for(SET_NAME, opt("--look", None) or data.get("look"))
 
+
+def _detect_default_engine():
+    """Choose the engine from the hardware, used only when RENDER_ENGINE is not set.
+
+    An NVIDIA GPU gets Cycles (OptiX, else CUDA); anything else keeps EEVEE, so the default stays right
+    on a Colab T4, on a workstation and on a CPU-only Ubuntu box alike. Probing never raises: a missing
+    cycles addon just means "no GPU found here"."""
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        for kind in ("OPTIX", "CUDA"):
+            try:
+                prefs.compute_device_type = kind
+                prefs.get_devices()
+            except Exception:
+                continue
+            if any(d.type == kind for d in prefs.devices):
+                return "CYCLES"
+    except Exception:
+        pass
+    return "BLENDER_EEVEE_NEXT" if bpy.app.version >= (4, 2) else "BLENDER_EEVEE"
+
+
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
-# RENDER_ENGINE=CYCLES (Kaggle, dual T4 + OptiX) -> default BLENDER_EEVEE (local, any GPU)
-scene.render.engine = os.environ.get("RENDER_ENGINE", "BLENDER_EEVEE")
+# RENDER_ENGINE=... overrides; unset or empty -> detect from the hardware
+engine = os.environ.get("RENDER_ENGINE") or _detect_default_engine()
+try:
+    scene.render.engine = engine
+except TypeError:                       # a typo like RENDER_ENGINE=CYCLLES would die with a raw enum dump
+    print('unknown RENDER_ENGINE "%s" - using the detected default instead' % engine)
+    engine = _detect_default_engine()
+    scene.render.engine = engine
 scene.render.resolution_x, scene.render.resolution_y = RES
 scene.render.resolution_percentage = 100
 scene.render.fps = data["fps"]
@@ -73,21 +101,33 @@ if FR:
 ee = scene.eevee            # always readable; only the EEVEE branch writes to it
 final = QUALITY == "final"
 if scene.render.engine == "CYCLES":
-    # GPU-only OptiX. CPU is switched OFF so the T4s never wait on slow CPU tiles.
+    # GPU only: OptiX when there is an NVIDIA card, CUDA otherwise. CPU tiles are switched off so the
+    # GPU never waits on them; with no GPU at all we fall back to CPU rather than render nothing.
     cyc_prefs = bpy.context.preferences.addons["cycles"].preferences
-    cyc_prefs.compute_device_type = "OPTIX"
-    cyc_prefs.get_devices()
+    selected = None
+    for kind in ("OPTIX", "CUDA"):
+        try:
+            cyc_prefs.compute_device_type = kind
+            cyc_prefs.get_devices()
+        except Exception:
+            continue
+        if any(d.type == kind for d in cyc_prefs.devices):
+            selected = kind
+            break
     for d in cyc_prefs.devices:
-        d.use = (d.type == "OPTIX")                      # CPU explicitly disabled
-    scene.cycles.device = "GPU"
+        d.use = (selected is not None and d.type == selected)   # CPU explicitly disabled
+    scene.cycles.device = "GPU" if selected else "CPU"
     scene.cycles.samples = int(os.environ.get("CYCLES_SAMPLES", "16"))
     scene.cycles.use_adaptive_sampling = True
-    scene.cycles.adaptive_threshold = 0.04
+    scene.cycles.adaptive_threshold = 0.08
     scene.cycles.use_denoising = True
-    scene.cycles.denoiser = "OPTIX"
-    scene.cycles.max_bounces = 4
-    scene.cycles.diffuse_bounces = 2
-    scene.cycles.glossy_bounces = 2
+    # OpenImageDenoise, never OptiX: the OptiX denoiser dies in headless Colab/Kaggle containers with
+    # "Failed to create OptiX denoiser". OIDN needs no GPU context, so it works in -b mode.
+    scene.cycles.denoiser = "OPENIMAGEDENOISE"
+    scene.cycles.denoising_input_passes = "RGB"
+    scene.cycles.max_bounces = 2
+    scene.cycles.diffuse_bounces = 1
+    scene.cycles.glossy_bounces = 1
     scene.cycles.transmission_bounces = 2
     scene.cycles.volume_bounces = 0
     scene.cycles.caustics_reflective = False
@@ -462,15 +502,26 @@ def build_compositor(lk):
         cur = ex.outputs["Image"]
     if lk.get("bloom"):
         g = N.new("CompositorNodeGlare")
-        g.inputs["Type"].default_value = "Bloom"
+        # Blender 4.4+ exposes Type/Quality as menu sockets; 4.2 LTS keeps them as node properties.
+        if "Type" in g.inputs:
+            g.inputs["Type"].default_value = "Bloom"
+        else:
+            try:
+                g.glare_type = "BLOOM"                    # 4.2 LTS
+            except Exception:
+                pass
         try:
-            g.inputs["Quality"].default_value = "High" if final else "Medium"
+            if "Quality" in g.inputs:
+                g.inputs["Quality"].default_value = "High" if final else "Medium"
+            else:
+                g.quality = "HIGH" if final else "MEDIUM"
         except Exception:
             pass
         g.inputs["Threshold"].default_value = lk.get("bloom_threshold", 0.9)
         g.inputs["Smoothness"].default_value = 0.25
         g.inputs["Strength"].default_value = lk["bloom"]
-        g.inputs["Size"].default_value = lk.get("bloom_size", 0.55)
+        if "Size" in g.inputs:
+            g.inputs["Size"].default_value = lk.get("bloom_size", 0.55)
         L(cur, g.inputs["Image"])
         cur = g.outputs["Image"]
     to = N.new("CompositorNodeConvertColorSpace")
@@ -501,7 +552,16 @@ def build_compositor(lk):
     L(cur, back.inputs["Image"])
     out = N.new("NodeGroupOutput")
     L(back.outputs["Image"], out.inputs[0])
-    scene.compositing_node_group = ng
+    # Blender 5.0 renamed Scene.node_tree -> Scene.compositing_node_group; 4.2 LTS still uses the old
+    # one. If neither assignment is allowed the render still finishes, just without bloom/grade.
+    try:
+        scene.compositing_node_group = ng                 # 5.0+
+    except Exception:
+        try:
+            scene.use_nodes = True                        # 4.2 LTS
+            scene.node_tree = ng
+        except Exception:
+            print("note: this Blender refused the compositor, rendering without bloom/grade")
     try:
         scene.render.use_compositing = True
     except Exception:

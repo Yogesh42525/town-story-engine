@@ -31,10 +31,16 @@ ap.add_argument("--quality", default=None)
 ap.add_argument("--segs", default=None)
 ap.add_argument("--only-post", action="store_true")
 ap.add_argument("--ambience", action="store_true", help="add per-set ambience beds (off by default: user 2026-11-18)")
-ap.add_argument("--jobs", type=int, default=3, help="segments rendered at the same time")
+ap.add_argument("--jobs", type=int, default=None,
+                help="segments rendered at the same time (default: settings.json render_jobs, auto by hardware)")
 ap.add_argument("--grade", default="vivid", help="colour grade preset from grade.py, or none")
 ap.add_argument("--music-db", default="21", help="music bed level under the voice, dB")
 args = ap.parse_args()
+if args.jobs is None:
+    # no --jobs flag: same hardware auto-detect the rest of the engine uses (Kaggle 4 / GPU 2 / CPU 1)
+    sys.path.insert(0, ROOT)
+    import settings as _settings
+    args.jobs = int(_settings.load().get("render_jobs", 1))
 clip = os.path.abspath(args.clip)
 
 spec = importlib.util.spec_from_file_location("story", os.path.join(clip, "story.py"))
