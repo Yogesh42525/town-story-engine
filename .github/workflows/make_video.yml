@@ -225,6 +225,13 @@ jobs:
                       f"{indent}_set_glare_socket(g, "
                       f"['Highlights Smoothness', 'Smoothness', 'smoothness'], {rhs})"
                   )
+              elif 'inputs["Strength"]' in line or "inputs['Strength']" in line:
+                  indent = line[:len(line) - len(line.lstrip())]
+                  rhs = line.split('=', 1)[1].strip() if '=' in line else '1.0'
+                  new_lines.append(
+                      f"{indent}_set_glare_socket(g, "
+                      f"['Strength', 'strength', 'Intensity', 'intensity'], {rhs})"
+                  )
               else:
                   new_lines.append(line)
           code = "\n".join(new_lines) + "\n"
