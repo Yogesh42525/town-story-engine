@@ -160,7 +160,7 @@ jobs:
       - name: Check video staging
         run: python make_video.py check "$CLIP_NAME"
 
-      - name: Patch Blender 4.2 compositor and Glare threshold
+      - name: Patch Blender 4.2 compositor and Glare inputs
         run: |
           python - <<'PY'
           import re
@@ -179,17 +179,12 @@ jobs:
                   raise RuntimeError("scene.node_tree is None even after use_nodes=True")
               return sc.node_tree
 
-          def _set_glare_threshold(node, val):
-              # Blender 4.2: threshold is a node property
-              if hasattr(node, "threshold"):
-                  node.threshold = val
-                  return
-              # Fallback for versions where it is an input socket
-              for name in ("Highlights Threshold", "Threshold", "threshold"):
+          def _set_glare_socket(node, names, val):
+              for name in names:
                   if name in node.inputs:
                       node.inputs[name].default_value = val
                       return
-              print("WARNING: glare threshold not found; skipping")
+              print("WARNING: glare socket not found (%s); skipping" % names)
           '''
 
           if "_patched_get_comp_tree" not in code:
@@ -212,20 +207,30 @@ jobs:
               code
           )
 
-          # Patch lines that set inputs["Threshold"]
+          # Patch Glare socket assignments
           lines = code.splitlines()
           new_lines = []
           for line in lines:
               if 'inputs["Threshold"]' in line or "inputs['Threshold']" in line:
                   indent = line[:len(line) - len(line.lstrip())]
                   rhs = line.split('=', 1)[1].strip() if '=' in line else '0.9'
-                  new_lines.append(f"{indent}_set_glare_threshold(g, {rhs})")
+                  new_lines.append(
+                      f"{indent}_set_glare_socket(g, "
+                      f"['Highlights Threshold', 'Threshold', 'threshold'], {rhs})"
+                  )
+              elif 'inputs["Smoothness"]' in line or "inputs['Smoothness']" in line:
+                  indent = line[:len(line) - len(line.lstrip())]
+                  rhs = line.split('=', 1)[1].strip() if '=' in line else '0.25'
+                  new_lines.append(
+                      f"{indent}_set_glare_socket(g, "
+                      f"['Highlights Smoothness', 'Smoothness', 'smoothness'], {rhs})"
+                  )
               else:
                   new_lines.append(line)
           code = "\n".join(new_lines) + "\n"
 
           p.write_text(code, encoding="utf-8")
-          print("Patched blender_render.py for Blender 4.2 (compositor + Glare threshold property)")
+          print("Patched blender_render.py for Blender 4.2 (compositor + Glare sockets)")
           PY
 
       - name: Render final video
