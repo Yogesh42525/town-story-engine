@@ -160,11 +160,53 @@ jobs:
       - name: Check video staging
         run: python make_video.py check "$CLIP_NAME"
 
+      - name: Patch Blender 4.2 compositor node tree
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          p = Path("bounce/render/blender_render.py")
+          code = p.read_text(encoding="utf-8")
+
+          helper = '''
+          _patched_dummy = None
+          def _patched_get_comp_tree():
+              sc = bpy.context.scene
+              sc.use_nodes = True
+              if sc.node_tree is None:
+                  raise RuntimeError("scene.node_tree is None even after use_nodes=True")
+              return sc.node_tree
+          '''
+
+          if "_patched_get_comp_tree" not in code:
+              code = code.replace("import bpy", "import bpy\n" + helper, 1)
+
+          code = re.sub(
+              r'bpy\.data\.node_groups\.new\s*\(\s*[\'"]bounce_comp[\'"]\s*,\s*[\'"]CompositorNodeTree[\'"]\s*\)',
+              '_patched_get_comp_tree()',
+              code
+          )
+          code = re.sub(
+              r'bpy\.data\.node_groups\.get\s*\(\s*[\'"]bounce_comp[\'"]\s*\)',
+              'None',
+              code
+          )
+          code = re.sub(
+              r'(?:bpy\.context\.)?(?:scene|sc)\.node_tree\s*=',
+              '_patched_dummy =',
+              code
+          )
+
+          p.write_text(code, encoding="utf-8")
+          print("Patched bounce/render/blender_render.py for Blender 4.2")
+          PY
+
       - name: Render final video
         run: python make_video.py final "$CLIP_NAME"
 
       - name: Upload final video
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: town-video-${{ inputs.clip_name }}
