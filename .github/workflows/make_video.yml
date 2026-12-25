@@ -1,0 +1,181 @@
+name: Make town video
+
+on:
+  workflow_dispatch:
+    inputs:
+      story_idea:
+        description: "Story idea or script to turn into a 45-second video"
+        required: true
+        type: string
+      clip_name:
+        description: "Clip folder name"
+        required: true
+        default: my_short
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  make-video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CLIP_NAME: ${{ inputs.clip_name }}
+      STORY_IDEA: ${{ inputs.story_idea }}
+      PIP_NO_CACHE_DIR: "1"
+      PYTHONUNBUFFERED: "1"
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      EGL_PLATFORM: "surfaceless"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create Python virtual environment
+        run: |
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          "$GITHUB_WORKSPACE/.venv/bin/python" -m pip install --upgrade pip
+          "$GITHUB_WORKSPACE/.venv/bin/python" --version
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ffmpeg \
+            libxi6 libxrender1 libxxf86vm1 libxfixes3 libgl1 libglu1-mesa \
+            libegl1 libegl-mesa0 libglx-mesa0 libgl1-mesa-dri libgbm1
+          ffmpeg -version
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.6.0 torchaudio==2.6.0
+          python -m pip install \
+            'numpy<2' scipy pillow 'opencv-python-headless<5' soundfile \
+            'pocketsphinx==5.0.4' 'chatterbox-tts==0.1.7'
+          python -c "import numpy, scipy, PIL, cv2, soundfile, pocketsphinx; print('Python packages OK')"
+
+      - name: Install portable Blender 4.2
+        run: |
+          BLENDER_VERSION=4.2.22
+          BLENDER_URL="https://download.blender.org/release/Blender4.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          echo "Downloading $BLENDER_URL"
+          curl -fsSL --retry 3 --retry-delay 5 -o /tmp/blender.tar.xz "$BLENDER_URL"
+          rm -rf "$HOME/blender"
+          mkdir -p "$HOME/blender"
+          tar -xJf /tmp/blender.tar.xz -C "$HOME/blender" --strip-components=1
+          rm -f /tmp/blender.tar.xz
+          echo "$HOME/blender" >> "$GITHUB_PATH"
+          echo "BLENDER=$HOME/blender/blender" >> "$GITHUB_ENV"
+          export PATH="$HOME/blender:$PATH"
+          blender --version
+
+      - name: Configure settings and check setup
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          path = "settings.json"
+          cfg = {}
+          if os.path.exists(path):
+              with open(path, encoding="utf-8") as f:
+                  cfg = json.load(f)
+          voice = cfg.setdefault("voice", {})
+          voice["provider"] = "chatterbox"
+          voice["ref_wav"] = "assets/verity_ref.wav"
+          cfg["blender"] = os.path.expanduser("~/blender/blender")
+          cfg["render_jobs"] = 1
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+              f.write("\n")
+          PY
+          python setup_check.py
+
+      - name: Create clip and check plan
+        run: |
+          python make_video.py new "$CLIP_NAME" --text "$STORY_IDEA"
+          python - <<'PY'
+          import json
+          import os
+          import sys
+
+          clip_dir = os.path.join("bounce", "clips", os.environ["CLIP_NAME"])
+          script_path = os.path.join(clip_dir, "script.txt")
+          plan_path = os.path.join(clip_dir, "plan.json")
+
+          if not os.path.isfile(script_path) or not open(script_path, encoding="utf-8").read().strip():
+              sys.exit("script.txt is empty; give a non-empty story_idea")
+
+          with open(plan_path, encoding="utf-8") as f:
+              plan = json.load(f)
+
+          beats = plan.get("beats")
+          if not isinstance(beats, list) or not beats:
+              sys.exit("plan.json has no beats")
+
+          cast = plan.get("cast") or {}
+          if not cast:
+              avatars_dir = os.path.join("assets", "avatars_classic")
+              names = sorted(
+                  n for n in os.listdir(avatars_dir)
+                  if os.path.isfile(os.path.join(avatars_dir, n, "avatar.json"))
+              )
+              if not names:
+                  sys.exit("no characters found in assets/avatars_classic")
+              cast = {"narrator": "red" if "red" in names else names[0]}
+              plan["cast"] = cast
+
+          for i, beat in enumerate(beats):
+              if not isinstance(beat, dict) or not str(beat.get("text", "")).strip():
+                  sys.exit("plan.json beat %d has no text" % i)
+              beat.setdefault("set", "baseplate")
+              beat.setdefault("place", {})
+              beat.setdefault("do", [])
+              who = set(beat["place"]) | {
+                  d.get("who") for d in beat["do"]
+                  if isinstance(d, dict) and d.get("who")
+              }
+              if not who:
+                  role = next(iter(cast))
+                  beat["place"][role] = [-6.0, 0.0, 0.0] if i == 0 else [0.0, 0.0, 0.0]
+                  if i == 0:
+                      beat["do"].append({"who": role, "do": "run", "to": [0.0, 0.0], "at": 0})
+
+          with open(plan_path, "w", encoding="utf-8") as f:
+              json.dump(plan, f, indent=2)
+              f.write("\n")
+          print("plan.json OK: %d beat(s)" % len(beats))
+          PY
+
+      - name: Make voice
+        run: python make_video.py voice "$CLIP_NAME" --target 45 --redo
+
+      - name: Check video staging
+        run: python make_video.py check "$CLIP_NAME"
+
+      - name: Render final video
+        run: python make_video.py final "$CLIP_NAME"
+
+      - name: Upload final video
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: town-video-${{ inputs.clip_name }}
+          path: bounce/clips/${{ inputs.clip_name }}/out.mp4
+          if-no-files-found: error
+
+      - name: Upload clip folder as fallback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: town-clip-${{ inputs.clip_name }}
+          path: bounce/clips/${{ inputs.clip_name }}/
+          if-no-files-found: warn
+          retention-days: 7
