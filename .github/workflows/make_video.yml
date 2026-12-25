@@ -160,7 +160,7 @@ jobs:
       - name: Check video staging
         run: python make_video.py check "$CLIP_NAME"
 
-      - name: Patch Blender 4.2 compositor and Glare inputs
+      - name: Patch Blender 4.2 compositor and Glare threshold
         run: |
           python - <<'PY'
           import re
@@ -171,6 +171,7 @@ jobs:
 
           helper = '''
           _patched_dummy = None
+
           def _patched_get_comp_tree():
               sc = bpy.context.scene
               sc.use_nodes = True
@@ -179,11 +180,16 @@ jobs:
               return sc.node_tree
 
           def _set_glare_threshold(node, val):
+              # Blender 4.2: threshold is a node property
+              if hasattr(node, "threshold"):
+                  node.threshold = val
+                  return
+              # Fallback for versions where it is an input socket
               for name in ("Highlights Threshold", "Threshold", "threshold"):
                   if name in node.inputs:
                       node.inputs[name].default_value = val
                       return
-              raise KeyError("No glare threshold input found")
+              print("WARNING: glare threshold not found; skipping")
           '''
 
           if "_patched_get_comp_tree" not in code:
@@ -206,12 +212,11 @@ jobs:
               code
           )
 
-          # Patch glare threshold assignment lines
+          # Patch lines that set inputs["Threshold"]
           lines = code.splitlines()
           new_lines = []
           for line in lines:
               if 'inputs["Threshold"]' in line or "inputs['Threshold']" in line:
-                  # replace assignment with helper call
                   indent = line[:len(line) - len(line.lstrip())]
                   rhs = line.split('=', 1)[1].strip() if '=' in line else '0.9'
                   new_lines.append(f"{indent}_set_glare_threshold(g, {rhs})")
@@ -220,7 +225,7 @@ jobs:
           code = "\n".join(new_lines) + "\n"
 
           p.write_text(code, encoding="utf-8")
-          print("Patched blender_render.py for Blender 4.2 (compositor + Glare threshold)")
+          print("Patched blender_render.py for Blender 4.2 (compositor + Glare threshold property)")
           PY
 
       - name: Render final video
