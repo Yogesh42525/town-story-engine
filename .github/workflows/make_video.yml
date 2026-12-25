@@ -160,7 +160,7 @@ jobs:
       - name: Check video staging
         run: python make_video.py check "$CLIP_NAME"
 
-      - name: Patch Blender 4.2 compositor node tree
+      - name: Patch Blender 4.2 compositor and Glare inputs
         run: |
           python - <<'PY'
           import re
@@ -177,11 +177,19 @@ jobs:
               if sc.node_tree is None:
                   raise RuntimeError("scene.node_tree is None even after use_nodes=True")
               return sc.node_tree
+
+          def _set_glare_threshold(node, val):
+              for name in ("Highlights Threshold", "Threshold", "threshold"):
+                  if name in node.inputs:
+                      node.inputs[name].default_value = val
+                      return
+              raise KeyError("No glare threshold input found")
           '''
 
           if "_patched_get_comp_tree" not in code:
               code = code.replace("import bpy", "import bpy\n" + helper, 1)
 
+          # Patch compositor tree creation
           code = re.sub(
               r'bpy\.data\.node_groups\.new\s*\(\s*[\'"]bounce_comp[\'"]\s*,\s*[\'"]CompositorNodeTree[\'"]\s*\)',
               '_patched_get_comp_tree()',
@@ -198,8 +206,21 @@ jobs:
               code
           )
 
+          # Patch glare threshold assignment lines
+          lines = code.splitlines()
+          new_lines = []
+          for line in lines:
+              if 'inputs["Threshold"]' in line or "inputs['Threshold']" in line:
+                  # replace assignment with helper call
+                  indent = line[:len(line) - len(line.lstrip())]
+                  rhs = line.split('=', 1)[1].strip() if '=' in line else '0.9'
+                  new_lines.append(f"{indent}_set_glare_threshold(g, {rhs})")
+              else:
+                  new_lines.append(line)
+          code = "\n".join(new_lines) + "\n"
+
           p.write_text(code, encoding="utf-8")
-          print("Patched bounce/render/blender_render.py for Blender 4.2")
+          print("Patched blender_render.py for Blender 4.2 (compositor + Glare threshold)")
           PY
 
       - name: Render final video
